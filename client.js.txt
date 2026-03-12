@@ -1,0 +1,781 @@
+
+<script>
+// ── INJECTED SERVER CONFIG ────────────────────────────────────
+const SECTION_CFG = ${secCfg};
+const PROV_CFG    = ${provCfg};
+const LANGS       = ${JSON.stringify(LANGUAGES)};
+
+// ── STATE ─────────────────────────────────────────────────────
+var STORE        = { sections:{}, breaking:[], updatedAt:null };
+var curSec       = "india";
+var curLang      = { code:"en", name:"English", native:"English" };
+var aiCfg        = { provider:"groq", model:"", hasKey:false };
+var sseConn      = null;
+var breakX       = 0, breakRAF = null;
+var progState    = {};
+var nextRefresh  = null;
+var curArticleId = null;
+var artCache     = {};
+// User news preferences
+var userPrefs    = { prompt:"", active:false };
+
+// ── INIT ──────────────────────────────────────────────────────
+window.addEventListener("DOMContentLoaded", function() {
+  document.getElementById("util-dt").textContent =
+    new Date().toLocaleDateString("en-IN",{weekday:"short",day:"numeric",month:"short",year:"numeric"});
+  document.getElementById("mh-date").textContent =
+    new Date().toLocaleDateString("en-IN",{weekday:"long",day:"numeric",month:"long",year:"numeric"});
+
+  buildLangGrid();
+  buildProviderGrid();
+  loadHealth().then(function() { loadStore().then(function() {
+    renderSection(); updateNavCounts(); startWafPoll(); scheduleNextRefresh();
+  }); });
+
+  // Close lang dropdown on outside click
+  document.addEventListener("click", function(e) {
+    var wrap = document.getElementById("lang-wrap");
+    if (wrap && !wrap.contains(e.target))
+      document.getElementById("lang-dropdown").classList.remove("open");
+  });
+});
+
+// ── HEALTH / STORE ────────────────────────────────────────────
+async function loadHealth() {
+  try {
+    var h = await fetch("/api/health").then(function(r){ return r.json(); });
+    aiCfg.provider = h.provider || "groq";
+    aiCfg.model    = h.model    || "";
+    aiCfg.hasKey   = !!h.hasKey;
+    updateAIBadge();
+    if (h.hasKey) hideBanner();
+  } catch(e) { console.warn("health check failed:", e.message); }
+}
+
+async function loadStore() {
+  try {
+    var d = await fetch("/api/store").then(function(r){ return r.json(); });
+    if (d.ok) { STORE = d; updateMeta(); renderBreaking(); }
+  } catch(e) { console.warn("store load failed:", e.message); }
+}
+
+function hideBanner() {
+  var b = document.getElementById("key-banner");
+  if (b) b.style.display = "none";
+}
+
+function updateMeta() {
+  var total    = Object.values(STORE.sections||{}).reduce(function(n,s){ return n+s.length; }, 0);
+  var expanded = Object.values(STORE.sections||{}).flat().filter(function(a){ return a.aiExpanded; }).length;
+  if (total > 0) {
+    var el = document.getElementById("mh-stats");
+    if (el) el.textContent = total + " articles · " + expanded + " AI-expanded · Live from 50+ sources";
+    if (STORE.updatedAt) {
+      var u = document.getElementById("mh-updated");
+      if (u) u.textContent = "Updated: " + new Date(STORE.updatedAt).toLocaleTimeString("en-IN");
+    }
+  }
+}
+
+// ── AI BADGE ─────────────────────────────────────────────────
+function updateAIBadge() {
+  var badge = document.getElementById("ai-badge");
+  if (!badge) return;
+  var p = PROV_CFG[aiCfg.provider];
+  var pname = p ? p.name : aiCfg.provider;
+  var mshort = aiCfg.model ? aiCfg.model.split("-").slice(-2).join("-") : "";
+  badge.textContent = "\u2699 " + pname + (mshort ? " \xb7 " + mshort : "") + "  " + (aiCfg.hasKey ? "\u2713" : "\u2717");
+}
+
+// ── QUICK SAVE KEY (banner) ────────────────────────────────────
+async function quickSaveKey() {
+  var key = document.getElementById("key-input").value.trim();
+  if (!key) { alert("Please paste your API key first."); return; }
+  var provider = key.startsWith("gsk_") ? "groq"
+               : key.startsWith("sk-ant-") ? "claude"
+               : key.startsWith("sk-") ? "openai"
+               : key.startsWith("AI") ? "gemini"
+               : "groq";
+  var provObj = PROV_CFG[provider] || PROV_CFG["groq"];
+  var model   = provObj ? provObj.defaultModel : "";
+  try {
+    var r = await fetch("/api/set-ai", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: provider, model: model, apiKey: key })
+    });
+    var d = await r.json();
+    if (d.ok) {
+      aiCfg = { provider: provider, model: model, hasKey: true };
+      updateAIBadge();
+      hideBanner();
+      showToast("\u2713 API key saved! Click \u26a1 Fetch News to load articles.", "ok");
+    } else {
+      showToast("\u2717 Error: " + (d.error || "Could not save key"), "err");
+    }
+  } catch(e) {
+    showToast("\u2717 Network error: " + e.message, "err");
+  }
+}
+
+// ── BREAKING TICKER ───────────────────────────────────────────
+function renderBreaking() {
+  var items = STORE.breaking || [];
+  var bar   = document.getElementById("breaking-bar");
+  if (!items.length) { bar.classList.remove("show"); return; }
+  bar.classList.add("show");
+  var inner = document.getElementById("break-inner");
+  var triple = items.concat(items).concat(items);
+  inner.innerHTML = triple.map(function(b) {
+    return '<span class="break-item"><span class="break-sep">\u25c6</span>' + esc(b.text)
+      + ' <span style="opacity:.45;font-size:10px">[' + esc(b.region||"") + ']</span></span>';
+  }).join("");
+  if (breakRAF) cancelAnimationFrame(breakRAF);
+  function tick() {
+    breakX -= 0.5;
+    if (Math.abs(breakX) > items.length * 520) breakX = 0;
+    inner.style.transform = "translateX(" + breakX + "px)";
+    breakRAF = requestAnimationFrame(tick);
+  }
+  breakRAF = requestAnimationFrame(tick);
+}
+
+// ── GENERATE ─────────────────────────────────────────────────
+function startGenerate() {
+  var btn = document.getElementById("refresh-btn");
+  btn.disabled = true;
+  btn.textContent = "\u23f3 Fetching...";
+  document.getElementById("prog-outer").classList.add("show");
+  progState = {};
+  document.getElementById("prog-chips").innerHTML = "";
+  if (sseConn) sseConn.close();
+  var url = "/api/generate";
+  if (userPrefs.active && userPrefs.prompt)
+    url += "?prefs=" + encodeURIComponent(userPrefs.prompt);
+  sseConn = new EventSource(url);
+  sseConn.onmessage = function(e) { handleProgress(JSON.parse(e.data)); };
+  sseConn.onerror   = function() { sseConn.close(); finishGenerate(); };
+}
+
+function handleProgress(msg) {
+  if (msg.type === "progress") {
+    progState[msg.section] = msg;
+    renderChips();
+    if (msg.status === "done") {
+      loadStore().then(function() {
+        updateNavCounts();
+        if (curSec === msg.section) renderSection();
+        updateMeta(); renderBreaking();
+      });
+    }
+  }
+  if (msg.type === "complete") {
+    loadStore().then(function() { updateNavCounts(); renderSection(); updateMeta(); renderBreaking(); });
+    finishGenerate();
+    scheduleNextRefresh();
+    setTimeout(function() { document.getElementById("prog-outer").classList.remove("show"); }, 5000);
+    if (sseConn) sseConn.close();
+  }
+}
+
+function renderChips() {
+  var statusIcons = { done:"\u2713", fetching:"\ud83d\udce1", enhancing:"\u2728", imaging:"\ud83d\uddbc", error:"\u2717" };
+  var statusCls   = { done:"chip-done", fetching:"chip-fetch", enhancing:"chip-enhance", imaging:"chip-imaging", error:"chip-error" };
+  var html = "";
+  Object.values(progState).forEach(function(p) {
+    var cls  = statusCls[p.status]  || "chip-wait";
+    var ic   = statusIcons[p.status] || "\xb7";
+    var cfg  = SECTION_CFG[p.section] || {};
+    var cnt  = p.count ? " (" + p.count + ")" : "";
+    html += '<span class="prog-chip ' + cls + '">' + ic + " " + esc(cfg.label || p.section) + cnt + "</span>";
+  });
+  document.getElementById("prog-chips").innerHTML = html;
+}
+
+function finishGenerate() {
+  var btn = document.getElementById("refresh-btn");
+  btn.disabled = false;
+  btn.textContent = "\u21ba Refresh";
+}
+
+function scheduleNextRefresh() {
+  if (nextRefresh) clearTimeout(nextRefresh);
+  var next = Date.now() + 30 * 60 * 1000;
+  function tick() {
+    var rem = next - Date.now();
+    if (rem <= 0) { startGenerate(); return; }
+    var m = Math.floor(rem / 60000), s = Math.floor((rem % 60000) / 1000);
+    var el = document.getElementById("mh-next");
+    if (el) el.textContent = "Refresh in " + pad(m) + ":" + pad(s);
+    nextRefresh = setTimeout(tick, 1000);
+  }
+  tick();
+}
+function pad(n) { return String(n).padStart(2, "0"); }
+
+// ── SECTION NAV ───────────────────────────────────────────────
+function goSection(key) {
+  curSec = key;
+  document.querySelectorAll(".nav-tab").forEach(function(b) {
+    b.classList.toggle("active", b.dataset.sec === key);
+  });
+  renderSection();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function updateNavCounts() {
+  document.querySelectorAll(".nav-tab[data-sec]").forEach(function(btn) {
+    var c = (STORE.sections && STORE.sections[btn.dataset.sec] || []).length;
+    var badge = btn.querySelector(".cnt");
+    if (!badge && c > 0) { badge = document.createElement("span"); badge.className = "cnt"; btn.appendChild(badge); }
+    if (badge) { if (c > 0) badge.textContent = c; else badge.remove(); }
+  });
+}
+
+// ── IMAGE HELPERS ─────────────────────────────────────────────
+function imgWrap(img, wrapCls, imgCls, altText) {
+  if (!img || !img.url) return "";
+  var credit = img.source
+    ? '<div class="img-credit">' + esc(img.source) + (img.license ? " \xb7 " + esc(img.license) : "") + "</div>"
+    : "";
+  return '<div class="' + wrapCls + '">'
+    + '<img class="' + imgCls + '" src="' + esc(img.url) + '" alt="' + esc(altText || "") + '" loading="lazy" onerror="this.parentElement.style.display=\'none\'"/>'
+    + credit + "</div>";
+}
+
+function urgBadge(u) {
+  var v = u || "medium";
+  return '<span class="urg urg-' + v + '">' + v.toUpperCase() + "</span>";
+}
+
+// ── RENDER SECTION ────────────────────────────────────────────
+function renderSection() {
+  var area = document.getElementById("content");
+  area.className = "fadein";
+  void area.offsetWidth; // reflow for animation
+
+  if (curSec === "waf")   { renderWafSection(area); return; }
+  if (curSec === "prefs") { renderPrefsSection(area); return; }
+
+  var arts    = (STORE.sections && STORE.sections[curSec]) || [];
+  var cfg     = SECTION_CFG[curSec] || { label: curSec, style: "list" };
+  var isIndia = curSec === "india" || curSec === "indianbiz" || curSec === "indiansport";
+
+  if (!arts.length) {
+    area.innerHTML = '<div class="empty">'
+      + '<div class="empty-icon">' + esc(cfg.icon || "\ud83d\udcf0") + "</div>"
+      + '<div class="empty-title">' + esc(cfg.label) + "</div>"
+      + '<div class="empty-sub">Click <b>\u26a1 Fetch News</b> to load live articles with 500+ word AI expansion.</div>'
+      + '<button class="empty-btn" onclick="startGenerate()">\u26a1 Fetch Live News</button>'
+      + "</div>";
+    return;
+  }
+
+  var fresh   = STORE.updatedAt ? '<span class="sec-hdr-fresh">LIVE \xb7 ' + timeAgo(STORE.updatedAt) + "</span>" : "";
+  var hdrCls  = isIndia ? " india" : "";
+  var html    = '<div class="sec-hdr' + hdrCls + '">'
+    + '<span class="sec-hdr-icon">' + esc(cfg.icon || "") + "</span>"
+    + '<span class="sec-hdr-title">' + esc(cfg.label) + "</span>"
+    + fresh
+    + '<span class="sec-hdr-count">' + arts.length + " articles</span>"
+    + "</div>";
+
+  if (cfg.style === "hero" || curSec === "india" || curSec === "top") {
+    html += buildHero(arts.slice(0, 5));
+    if (arts.length > 5) {
+      html += '<div class="sec-hdr-sub" style="margin-top:20px">More ' + esc(cfg.label) + " Stories</div>";
+      html += buildCardGrid(arts.slice(5));
+    }
+  } else if (cfg.style === "grid") {
+    html += buildCardGrid(arts);
+  } else {
+    html += buildList(arts);
+  }
+
+  area.innerHTML = html;
+}
+
+// ── HERO ─────────────────────────────────────────────────────
+function buildHero(arts) {
+  if (!arts.length) return "";
+  var a     = arts[0];
+  var sides = arts.slice(1, 5);
+
+  var heroImg = imgWrap(a.image, "hero-img-wrap", "hero-img", a.headline);
+  var srcSpan = a.source ? '<span style="color:var(--red);font-weight:700">' + esc(a.source) + "</span>" : "";
+  var wcSpan  = a.wordCount ? '<span class="word-count">~' + a.wordCount + " words</span>" : "";
+  var srcLink = a.link
+    ? '<a style="color:var(--ink5);font-size:10px;text-decoration:underline" href="' + esc(a.link) + '" target="_blank" onclick="event.stopPropagation()">Source \u2197</a>'
+    : "";
+
+  var sidesHTML = "";
+  sides.forEach(function(s) {
+    var si  = imgWrap(s.image, "hsi-img", "hsi-img-el", s.headline);
+    var swc = s.wordCount ? " \xb7 ~" + s.wordCount + " words" : "";
+    sidesHTML += '<div class="hero-side-item" onclick="openArticle(\'' + s.id + '\')">'
+      + si
+      + '<div class="hsi-cat">' + esc(s.category) + "</div>"
+      + '<div class="hsi-hl">' + esc(s.headline) + "</div>"
+      + '<div class="hsi-meta">' + esc(s.source || "") + " \xb7 " + timeAgo(s.pubDate) + swc + "</div>"
+      + "</div>";
+  });
+
+  return '<div class="hero-wrap">'
+    + '<div class="hero-main" onclick="openArticle(\'' + a.id + '\')">'
+    + heroImg
+    + '<div class="hero-cat">' + esc(a.category) + "</div>"
+    + '<div class="hero-hl">' + esc(a.headline) + "</div>"
+    + '<div class="hero-lede">' + esc(a.lede) + "</div>"
+    + '<div class="hero-meta">' + srcSpan + "<span>" + timeAgo(a.pubDate) + "</span>"
+    + urgBadge(a.urgency) + wcSpan + srcLink + "</div>"
+    + "</div>"
+    + '<div class="hero-sidebar">' + sidesHTML + "</div>"
+    + "</div>";
+}
+
+// ── CARD GRID ─────────────────────────────────────────────────
+function buildCardGrid(arts) {
+  var html = '<div class="card-grid">';
+  arts.forEach(function(a) {
+    var ci  = imgWrap(a.image, "card-img", "card-img-el", a.headline);
+    var src = a.source ? '<div class="card-src">' + esc(a.source) + "</div>" : "";
+    var wc  = a.wordCount ? '<span class="word-count">~' + a.wordCount + " words</span>" : "";
+    html += '<div class="card" onclick="openArticle(\'' + a.id + '\')">'
+      + ci
+      + '<div class="card-body">'
+      + src
+      + '<div class="card-cat">' + esc(a.category) + "</div>"
+      + '<div class="card-hl">' + esc(a.headline) + "</div>"
+      + '<div class="card-lede">' + esc(a.lede) + "</div>"
+      + '<div class="card-meta"><span>' + timeAgo(a.pubDate) + "</span>"
+      + urgBadge(a.urgency) + wc + "</div>"
+      + "</div></div>";
+  });
+  return html + "</div>";
+}
+
+// ── LIST VIEW ─────────────────────────────────────────────────
+function buildList(arts) {
+  var html = '<div class="list-view">';
+  arts.forEach(function(a, i) {
+    var li  = imgWrap(a.image, "li-img", "li-img-el", a.headline);
+    var src = a.source ? '<div class="li-src">' + esc(a.source) + "</div>" : "";
+    var wc  = a.wordCount
+      ? '<div style="margin-top:5px;font-size:9.5px;color:#15803D;font-family:monospace">~' + a.wordCount + " words \xb7 " + timeAgo(a.pubDate) + "</div>"
+      : "";
+    var lnk = a.link
+      ? '<a style="color:var(--ink5);font-size:10px;text-decoration:underline" href="' + esc(a.link) + '" target="_blank" onclick="event.stopPropagation()">Source \u2197</a>'
+      : "";
+    html += '<div class="list-item" onclick="openArticle(\'' + a.id + '\')">'
+      + '<div class="li-num">' + String(i + 1).padStart(2, "0") + "</div>"
+      + '<div class="li-body">' + src
+      + '<div class="li-cat">'  + esc(a.category)  + "</div>"
+      + '<div class="li-hl">'   + esc(a.headline)  + "</div>"
+      + '<div class="li-lede">' + esc(a.lede)      + "</div>"
+      + wc + "</div>"
+      + '<div class="li-side">' + li + urgBadge(a.urgency) + "<br/>" + lnk + "</div>"
+      + "</div>";
+  });
+  return html + "</div>";
+}
+
+// ── ARTICLE READER ────────────────────────────────────────────
+function openArticle(id) {
+  var art = null;
+  var secs = STORE.sections || {};
+  for (var k in secs) {
+    var found = secs[k].find(function(a) { return a.id === id; });
+    if (found) { art = found; break; }
+  }
+  if (!art) return;
+  curArticleId = id;
+  renderReader(art);
+  document.getElementById("reader").classList.add("open");
+  document.body.style.overflow = "hidden";
+  var inner = document.getElementById("reader-inner");
+  if (inner) inner.scrollTop = 0;
+}
+
+function renderReader(art) {
+  var cfg = SECTION_CFG[art.section] || {};
+  var img = art.image;
+
+  // Hero image
+  var imgHTML = "";
+  if (img && img.url) {
+    imgHTML = '<div class="reader-hero-img">'
+      + '<img src="' + esc(img.url) + '" alt="' + esc(img.title || art.headline) + '" loading="lazy" onerror="this.parentElement.style.display=\'none\'"/>'
+      + '<div class="reader-img-caption">'
+      + (img.title ? "<span>" + esc(img.title.slice(0, 60)) + "</span>" : "<span></span>")
+      + "<span>" + esc(img.source || "") + (img.license ? " \xb7 " + esc(img.license) : "") + "</span>"
+      + "</div></div>";
+  }
+
+  // Date
+  var dateStr = new Date(art.pubDate || Date.now()).toLocaleString("en-IN", {
+    day:"numeric", month:"short", year:"numeric", hour:"2-digit", minute:"2-digit"
+  });
+
+  // Meta bar
+  var metaHTML = (art.source ? '<strong style="color:var(--red)">' + esc(art.source) + "</strong>" : "")
+    + "<span>" + dateStr + "</span>"
+    + urgBadge(art.urgency)
+    + (art.wordCount  ? '<span class="reader-wc">~' + art.wordCount + " words</span>" : "")
+    + (art.readTime   ? '<span style="color:var(--ink5)">' + art.readTime + " min read</span>" : "")
+    + (art.aiExpanded ? '<span class="reader-ai-badge">AI EXPANDED</span>' : "");
+
+  // Body
+  var bodyHTML = (art.body || []).map(function(p) {
+    return '<p class="reader-p">' + esc(p) + "</p>";
+  }).join("");
+
+  // Tags
+  var tagsHTML = "";
+  if ((art.tags || []).length) {
+    tagsHTML = '<div class="reader-tags">' + art.tags.map(function(t) {
+      return '<span class="reader-tag">' + esc(t) + "</span>";
+    }).join("") + "</div>";
+  }
+
+  // Footer
+  var footerHTML = (art.link ? '<a class="reader-orig" href="' + esc(art.link) + '" target="_blank">Read original article \u2197</a>' : "")
+    + (art.source ? "<span>Source: <strong>" + esc(art.source) + "</strong></span>" : "");
+
+  // Translation notice
+  var transNotice = art._translated
+    ? '<div class="reader-translate-notice">\ud83c\udf10 Translated to ' + esc(curLang.native) + " by AI</div>"
+    : "";
+
+  document.getElementById("reader-body").innerHTML =
+    imgHTML
+    + '<div class="reader-content-wrap">'
+    + transNotice
+    + '<div class="reader-sec">' + esc(cfg.icon || "") + " " + esc(cfg.label || art.section) + "</div>"
+    + '<h1 class="reader-hl">' + esc(art.headline) + "</h1>"
+    + '<div class="reader-meta">' + metaHTML + "</div>"
+    + '<p class="reader-lede">' + esc(art.lede) + "</p>"
+    + bodyHTML
+    + '<div class="reader-footer">' + footerHTML + "</div>"
+    + tagsHTML
+    + "</div>";
+
+  // Update translate button
+  var tb = document.getElementById("reader-trans-btn");
+  if (tb) tb.textContent = curLang.code !== "en" ? "\ud83c\udf10 " + curLang.native : "\ud83c\udf10 Translate";
+}
+
+function closeReaderBg(e) {
+  if (e.target === document.getElementById("reader")) closeReader();
+}
+function closeReader() {
+  document.getElementById("reader").classList.remove("open");
+  document.body.style.overflow = "";
+  curArticleId = null;
+}
+
+// ── TRANSLATION ───────────────────────────────────────────────
+async function translateCurrentArticle() {
+  if (!curArticleId) return;
+  if (curLang.code === "en") { openLangPicker(); return; }
+
+  var art = null;
+  var secs = STORE.sections || {};
+  for (var k in secs) {
+    var found = secs[k].find(function(a) { return a.id === curArticleId; });
+    if (found) { art = found; break; }
+  }
+  if (!art) return;
+
+  var cacheKey = curArticleId + "-" + curLang.code;
+  if (artCache[cacheKey]) { renderReader(artCache[cacheKey]); return; }
+
+  var tb = document.getElementById("reader-trans-btn");
+  if (tb) tb.textContent = "\u23f3 Translating...";
+  var banner = document.getElementById("translate-banner");
+  if (banner) { banner.classList.add("show"); document.getElementById("translate-msg").textContent = "Translating to " + curLang.native + "..."; }
+
+  try {
+    var r = await fetch("/api/translate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ article: art, targetLang: curLang.code, langName: curLang.native })
+    });
+    var data = await r.json();
+    if (data.ok) {
+      var translated = Object.assign({}, art, data.article, { _translated: true });
+      artCache[cacheKey] = translated;
+      renderReader(translated);
+    }
+  } catch(e) { console.warn("translate error:", e.message); }
+
+  if (banner) banner.classList.remove("show");
+  if (tb) tb.textContent = "\ud83c\udf10 " + curLang.native;
+}
+
+// ── LANGUAGE PICKER ───────────────────────────────────────────
+function buildLangGrid() {
+  var html = "";
+  LANGS.forEach(function(l) {
+    var active = l.code === "en" ? " active" : "";
+    html += '<div class="lang-opt' + active + '" data-code="' + l.code
+      + '" onclick="selectLang(\'' + l.code + '\')">'
+      + "<span>" + l.name + "</span>"
+      + '<span class="lang-opt-native">' + l.native + "</span>"
+      + "</div>";
+  });
+  var grid = document.getElementById("lang-grid");
+  if (grid) grid.innerHTML = html;
+}
+
+function toggleLang() {
+  var dd = document.getElementById("lang-dropdown");
+  dd.classList.toggle("open");
+  if (dd.classList.contains("open")) {
+    setTimeout(function() {
+      var s = document.getElementById("lang-search");
+      if (s) s.focus();
+    }, 60);
+  }
+}
+
+function filterLangs() {
+  var q = (document.getElementById("lang-search").value || "").toLowerCase();
+  document.querySelectorAll(".lang-opt").forEach(function(el) {
+    var txt = el.querySelector("span") ? el.querySelector("span").textContent.toLowerCase() : "";
+    el.style.display = (!q || txt.includes(q)) ? "" : "none";
+  });
+}
+
+function selectLang(code) {
+  var lang = LANGS.find(function(l) { return l.code === code; }) || LANGS[0];
+  curLang = lang;
+  var lbl = document.getElementById("lang-label");
+  if (lbl) lbl.textContent = lang.native;
+  document.querySelectorAll(".lang-opt").forEach(function(el) {
+    el.classList.toggle("active", el.dataset.code === code);
+  });
+  document.getElementById("lang-dropdown").classList.remove("open");
+  var rtl = ["ar","he","ur","fa"].includes(code);
+  document.documentElement.dir = rtl ? "rtl" : "ltr";
+  if (curArticleId && code !== "en") translateCurrentArticle();
+}
+
+function openLangPicker() {
+  document.getElementById("lang-dropdown").classList.add("open");
+}
+
+// ── AI SETTINGS MODAL ────────────────────────────────────────
+function buildProviderGrid() {
+  var html = "";
+  Object.keys(PROV_CFG).forEach(function(k) {
+    var p = PROV_CFG[k];
+    var active = k === aiCfg.provider ? " active" : "";
+    html += '<div class="provider-card' + active + '" data-prov="' + k + '" onclick="selectProvider(\'' + k + '\')">'
+      + '<div class="provider-name">' + p.name + "</div>"
+      + '<div class="provider-hint">' + p.keyHint + "</div>"
+      + "</div>";
+  });
+  var grid = document.getElementById("provider-grid");
+  if (grid) grid.innerHTML = html;
+}
+
+function selectProvider(key) {
+  aiCfg.provider = key;
+  document.querySelectorAll(".provider-card").forEach(function(c) {
+    c.classList.toggle("active", c.dataset.prov === key);
+  });
+  updateModelSelect();
+  var p = PROV_CFG[key];
+  var hint = document.getElementById("modal-hint");
+  if (hint) hint.textContent = p ? p.keyHint : "";
+}
+
+function updateModelSelect() {
+  var p   = PROV_CFG[aiCfg.provider];
+  var models = p ? (p.models || []) : [];
+  var sel = document.getElementById("model-select");
+  if (!sel) return;
+  sel.innerHTML = models.map(function(m) {
+    return '<option value="' + m + '"' + (m === aiCfg.model ? " selected" : "") + ">" + m + "</option>";
+  }).join("");
+}
+
+function openAISettings() {
+  document.getElementById("ai-modal").classList.add("open");
+  buildProviderGrid();
+  updateModelSelect();
+  var mk = document.getElementById("modal-key");
+  if (mk) mk.value = "";
+  var ms = document.getElementById("modal-status");
+  if (ms) ms.textContent = "";
+}
+
+function closeAIModal() {
+  document.getElementById("ai-modal").classList.remove("open");
+}
+function closeAIModalBg(e) {
+  if (e.target === document.getElementById("ai-modal")) closeAIModal();
+}
+
+async function saveAISettings() {
+  var provider = aiCfg.provider;
+  var model    = document.getElementById("model-select").value;
+  var key      = document.getElementById("modal-key").value.trim();
+  var st       = document.getElementById("modal-status");
+
+  if (!key) { st.className = "modal-status err"; st.textContent = "Please paste your API key."; return; }
+  st.className = "modal-status"; st.textContent = "Saving\u2026";
+
+  try {
+    var r = await fetch("/api/set-ai", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: provider, model: model, apiKey: key })
+    });
+    var d = await r.json();
+    if (d.ok) {
+      aiCfg = { provider: provider, model: model, hasKey: true };
+      updateAIBadge();
+      st.className = "modal-status ok";
+      st.textContent = "\u2713 Saved! Click \u26a1 Fetch News to load articles.";
+      hideBanner();
+      setTimeout(closeAIModal, 1800);
+    } else {
+      st.className = "modal-status err";
+      st.textContent = d.error || "Save failed. Check your key.";
+    }
+  } catch(e) {
+    st.className = "modal-status err";
+    st.textContent = "Network error: " + e.message;
+  }
+}
+
+// ── NEWS PREFERENCES (AI Agent) ───────────────────────────────
+function renderPrefsSection(area) {
+  var savedPrompt = userPrefs.prompt || "";
+  area.innerHTML = '<div class="sec-hdr">'
+    + '<span class="sec-hdr-icon">\ud83e\udd16</span>'
+    + '<span class="sec-hdr-title">AI News Preferences</span>'
+    + "</div>"
+    + '<div class="prefs-panel">'
+    + '<div class="prefs-desc">Tell the AI what kind of news you want to see. It will filter and prioritise articles across all sections based on your instructions.</div>'
+    + '<div class="prefs-examples">'
+    + '<strong>Examples:</strong>'
+    + '<span class="prefs-chip" onclick="setPrefsExample(this)">Focus on Indian politics and economy</span>'
+    + '<span class="prefs-chip" onclick="setPrefsExample(this)">Only cricket and football news</span>'
+    + '<span class="prefs-chip" onclick="setPrefsExample(this)">Technology and AI news only, no entertainment</span>'
+    + '<span class="prefs-chip" onclick="setPrefsExample(this)">Business and finance focused, include global markets</span>'
+    + '<span class="prefs-chip" onclick="setPrefsExample(this)">Climate and environment stories only</span>'
+    + '<span class="prefs-chip" onclick="setPrefsExample(this)">All India news: politics, business, sports, culture</span>'
+    + "</div>"
+    + '<textarea id="prefs-input" class="prefs-textarea" placeholder="Describe what news you want to see...\n\nExamples:\n\u2022 Show me mostly Indian politics and cricket\n\u2022 I want global technology and AI news\n\u2022 Focus on business and financial markets\n\u2022 Only high urgency breaking news">'
+    + esc(savedPrompt) + "</textarea>"
+    + '<div class="prefs-actions">'
+    + '<button class="prefs-save-btn" onclick="savePrefs()"><span>\ud83d\udcbe Save Preferences</span></button>'
+    + (userPrefs.active ? '<button class="prefs-clear-btn" onclick="clearPrefs()">\u2715 Clear &amp; Reset</button>' : "")
+    + "</div>"
+    + (userPrefs.active
+      ? '<div class="prefs-status active">\u2713 AI preferences active \u2014 fetching customised news based on your instructions</div>'
+      : '<div class="prefs-status">No preferences set \u2014 showing all news</div>')
+    + "</div>";
+}
+
+function setPrefsExample(el) {
+  var input = document.getElementById("prefs-input");
+  if (input) input.value = el.textContent;
+}
+
+function savePrefs() {
+  var input = document.getElementById("prefs-input");
+  var val   = input ? input.value.trim() : "";
+  userPrefs.prompt = val;
+  userPrefs.active = !!val;
+  showToast(val ? "\u2713 Preferences saved! Click \u26a1 Fetch News to apply." : "Preferences cleared.", "ok");
+  renderPrefsSection(document.getElementById("content"));
+}
+
+function clearPrefs() {
+  userPrefs = { prompt: "", active: false };
+  renderPrefsSection(document.getElementById("content"));
+  showToast("Preferences cleared.", "ok");
+}
+
+// ── WAF SECTION ───────────────────────────────────────────────
+async function renderWafSection(area) {
+  var s;
+  try { s = await fetch("/api/waf-stats").then(function(r){ return r.json(); }); }
+  catch(e) { s = {}; }
+  var SEV = { critical:"sv-c", high:"sv-h", medium:"sv-m", low:"sv-l", info:"sv-i" };
+  var kpiData = [
+    ["Total Requests", s.totalRequests||0, "b"],
+    ["Blocked", s.totalBlocked||0, "r"],
+    ["Blocked IPs", s.blockedIPCount||0, "r"],
+    ["Allowed", Math.max(0, (s.totalRequests||0) - (s.totalBlocked||0)), "g"]
+  ];
+  var kpiHTML = kpiData.map(function(row) {
+    return '<div class="waf-kpi"><div class="waf-kpi-val ' + row[2] + '">' + row[1].toLocaleString()
+      + '</div><div class="waf-kpi-label">' + row[0] + "</div></div>";
+  }).join("");
+  var evHTML = (s.recentEvents || []).slice(0, 80).map(function(e) {
+    var svCls = SEV[e.sev] || "sv-i";
+    var actCl = e.action === "BLOCK" ? "color:var(--red)" : "color:#15803D";
+    return '<div class="waf-row">'
+      + '<span style="color:#999;font-size:9.5px">' + esc((e.tsStr||"").slice(11,19)) + "</span>"
+      + '<span class="sv ' + svCls + '">' + esc((e.sev||"").toUpperCase()) + "</span>"
+      + '<span style="color:#555;font-size:9.5px;font-family:monospace">' + esc(e.ip||"") + "</span>"
+      + '<span style="color:#333;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px">' + esc(e.detail||"") + "</span>"
+      + '<span style="font-weight:700;font-size:10px;' + actCl + '">' + esc(e.action||"") + "</span>"
+      + "</div>";
+  }).join("");
+  area.innerHTML = '<div class="sec-hdr"><span class="sec-hdr-title">\ud83d\udee1 AI Web Application Firewall</span></div>'
+    + '<div class="waf-panel fadein">'
+    + '<div class="waf-kpis">' + kpiHTML + "</div>"
+    + '<div class="waf-log-hdr">Security Event Log</div>'
+    + '<div class="waf-log">' + evHTML + "</div>"
+    + "</div>";
+}
+
+// ── WAF POLL ─────────────────────────────────────────────────
+function startWafPoll() {
+  setInterval(async function() {
+    try {
+      var s  = await fetch("/api/waf-stats").then(function(r){ return r.json(); });
+      var el = document.getElementById("waf-ct");
+      if (el && s.totalBlocked > 0) el.textContent = "\xb7 " + s.totalBlocked + " blocked";
+    } catch(e) {}
+  }, 12000);
+}
+
+// ── TOAST ─────────────────────────────────────────────────────
+function showToast(msg, type) {
+  var t = document.getElementById("toast");
+  if (!t) {
+    t = document.createElement("div");
+    t.id = "toast";
+    t.style.cssText = "position:fixed;bottom:24px;right:24px;padding:12px 20px;border-radius:4px;font-size:13px;font-weight:600;font-family:'Source Sans 3',sans-serif;z-index:999;box-shadow:0 4px 20px rgba(0,0,0,.2);transition:opacity .3s;max-width:340px;line-height:1.4";
+    document.body.appendChild(t);
+  }
+  t.textContent = msg;
+  t.style.background = type === "ok" ? "#15803D" : "#C41E3A";
+  t.style.color = "#fff";
+  t.style.opacity = "1";
+  clearTimeout(t._timeout);
+  t._timeout = setTimeout(function() { t.style.opacity = "0"; }, 3500);
+}
+
+// ── UTILS ─────────────────────────────────────────────────────
+function esc(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+function timeAgo(ts) {
+  var d = Date.now() - (ts || 0);
+  if (d < 60000)    return "Just now";
+  if (d < 3600000)  return Math.floor(d/60000) + "m ago";
+  if (d < 86400000) return Math.floor(d/3600000) + "h ago";
+  return Math.floor(d/86400000) + "d ago";
+}
+</script>

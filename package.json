@@ -1,0 +1,7 @@
+{
+  "name": "global-newswire-v6",
+  "version": "6.0.0",
+  "type": "module",
+  "scripts": { "start": "node server.js", "dev": "node --watch server.js" },
+  "engines": { "node": ">=18.0.0" }
+}
